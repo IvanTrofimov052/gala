@@ -1,0 +1,33 @@
+Checks value-based legacy printers and their coexistence with type-based formatters.
+
+RUN: %clangxx -g -o %t legacy_pretty_printers/test_program.cc
+RUN: %lldb -b \
+RUN:       -o 'target variable matched' \
+RUN:       -o 'script import legacy_pretty_printers' \
+RUN:       -o 'target variable matched matched_iterator unmatched modern unmatched_pointer native' \
+RUN:       -o 'target variable hidden' \
+RUN:       -o 'script print("hidden children:", *(lldb.target.FindFirstGlobalVariable(name).GetNumChildren() for name in ("hidden", "modern")))' \
+RUN:       -o 'script print(gdb.default_visualizer(gdb.Value(lldb.target.FindFirstGlobalVariable("matched"))).to_string())' \
+RUN:       -o 'script legacy_pretty_printers.lookup.enabled = False' \
+RUN:       -o 'target variable matched' \
+RUN:       %t | FileCheck %s
+
+CHECK: matched = (field = 42)
+CHECK: matched = selected legacy printer
+CHECK: formatted = 43
+CHECK: matched_iterator = selected legacy printer
+CHECK: formatted = 44
+CHECK: unmatched =
+CHECK: field = 13
+CHECK: modern = selected modern printer{{$}}
+CHECK-NEXT: unmatched_pointer = {{(0x0+|nullptr)}}
+CHECK: native = ""
+CHECK-NEXT: (lldb) target variable hidden
+CHECK-NEXT: hidden = selected legacy printer{{$}}
+CHECK: hidden children: 0 0
+CHECK-NEXT: (lldb) script print(gdb.default_visualizer
+CHECK-NEXT: selected legacy printer
+CHECK: target variable matched
+CHECK: matched =
+CHECK-NOT: selected legacy printer
+CHECK: field = 42

@@ -40,6 +40,9 @@ LldbInternalDict = Dict
 LldbChildProvider = Any
 GdbObjectFile = Any
 
+_TYPE_OPTIONS = lldb.eTypeOptionCascade | lldb.eTypeOptionHideEmptyAggregates
+_native_printers: Dict[int, GdbMakePrinterFunc] = {}
+
 def _object_name(obj: Any) -> Optional[str]:
     """Returns a user-readable name for an object."""
     if hasattr(obj, 'name'):
@@ -89,7 +92,8 @@ def _make_lldb_type_callback(f: GdbTypeCallback) -> LldbTypeCallback:
     return wrapped_function
 
 def _make_lldb_summary_function(
-    make_printer_func: GdbMakePrinterFunc) -> LldbSummaryFunc:
+    make_printer_func: GdbMakePrinterFunc,
+    allow_unmatched: bool = False) -> LldbSummaryFunc:
     """Returns an lldb summary function for a given gdb prettyprinter.
 
     make_printer_func can be a function, or also a class where the constructor
@@ -104,12 +108,15 @@ def _make_lldb_summary_function(
             # follow pointers. However, existing gdb prettyprinters won't
             # necessarily work when getting a T* instead of a T, so we need
             # to dereference pointers before calling the prettyprinter.
-            if sbvalue.GetType().IsPointerType():
+            if not allow_unmatched and sbvalue.GetType().IsPointerType():
                 sbvalue = sbvalue.Dereference()
             pp = make_printer_func(gdb.Value(sbvalue.GetNonSyntheticValue()))
-            if pp:
+            if pp is not None:
+                if allow_unmatched and not hasattr(pp, 'to_string'):
+                    return ''
                 try:
-                    summary = str(pp.to_string())
+                    result = pp.to_string()
+                    summary = '' if allow_unmatched and result is None else str(result)
                 except Exception as e:
                     summary = 'Error generating summary string: %s\n' % e
                     if DEBUG_ENABLED:
@@ -118,6 +125,8 @@ def _make_lldb_summary_function(
                     pp.display_hint() == 'string'):
                     summary = '"%s"' % summary
                 return summary
+            if allow_unmatched:
+                return ''
             raise RuntimeError('Prettyprinter does not match given value.')
         finally:
             gdb.gala_set_current_target(old_target)
@@ -179,7 +188,8 @@ def _named_sbvalue(
                         lldb.eBasicTypeChar).GetArrayType(len(s)))
 
 def _make_child_provider_class(
-    make_printer_func: GdbMakePrinterFunc) -> LldbChildProvider:
+    make_printer_func: GdbMakePrinterFunc,
+    allow_unmatched: bool = False) -> LldbChildProvider:
     """Returns an lldb child provider class for a given gdb prettyprinter.
 
     make_printer_func can be a function, or also a class where the constructor
@@ -189,7 +199,9 @@ def _make_child_provider_class(
     class Provider:
         def __init__(
                 self, sbvalue: lldb.SBValue, internal_dict: LldbInternalDict):
-            if sbvalue.GetType().IsPointerType():
+            if allow_unmatched:
+                sbvalue = sbvalue.GetNonSyntheticValue()
+            elif sbvalue.GetType().IsPointerType():
                 sbvalue = sbvalue.Dereference()
             self._sbvalue = sbvalue
             self._pp = None
@@ -212,7 +224,7 @@ def _make_child_provider_class(
                     'Error calling into GDB printer "%s".\n%s'
                     % (make_printer_func, traceback.format_exc()))
                 return
-            if not self._pp:
+            if self._pp is None and not allow_unmatched:
                 raise RuntimeError('Prettyprinter does not match given value.')
 
         @_set_current_target
@@ -223,7 +235,14 @@ def _make_child_provider_class(
                 return
             if not self._children_iterator:
                 try:
-                    self._children_iterator = self._pp.children()
+                    children = self._pp.children()
+                    if not children:
+                        return
+                    # Older printer scripts can return a Python 2 iterator.
+                    if hasattr(children, 'next') and not hasattr(children, '__next__'):
+                        self._children_iterator = iter(children.next, object())
+                    else:
+                        self._children_iterator = iter(children)
                 except:
                     self._captured_errors.append(
                         'Error calling "children" on the GDB pretty printer.\n%s'
@@ -289,6 +308,8 @@ def _make_child_provider_class(
 
         @_set_current_target
         def num_children(self, max_count: int) -> int:
+            if allow_unmatched and self._pp is None:
+                return self._sbvalue.GetNumChildren(max_count)
             # See if the prettyprinter supports our num_children extension.
             if hasattr(self._pp, 'num_children'):
                 return self._pp.num_children(max_count * self._child_coeff) // self._child_coeff
@@ -320,6 +341,9 @@ def _make_child_provider_class(
 
         @_set_current_target
         def get_child_index(self, name: str) -> int:
+            if allow_unmatched and self._pp is None:
+                index = self._sbvalue.GetIndexOfChildWithName(name)
+                return -1 if index == lldb.LLDB_INVALID_INDEX32 else index
             if self._get_display_hint() == 'array':
                 try:
                     return int(name.lstrip('[').rstrip(']'))
@@ -329,6 +353,8 @@ def _make_child_provider_class(
 
         @_set_current_target
         def get_child_at_index(self, index: int) -> Optional[lldb.SBValue]:
+            if allow_unmatched and self._pp is None:
+                return self._sbvalue.GetChildAtIndex(index)
             self._get_children((index + 1) * self._child_coeff)
             # lldb-vscode currently relies on the fact that passing an invalid
             # index to SBValue.GetChildAtIndex "works" (it returns a non-valid
@@ -354,22 +380,104 @@ def _make_child_provider_class(
 
         @_set_current_target
         def update(self) -> None:
+            if allow_unmatched:
+                self._pp = None
+                self._child_coeff = 1
+                self.find_pretty_printer()
             self._children = []
             self._children_iterator = None
             self._iter_count = 0
 
         @_set_current_target
         def has_children(self) -> bool:
+            if allow_unmatched and self._pp is None:
+                return self._sbvalue.MightHaveChildren()
             return hasattr(self._pp, 'children')
 
         @_set_current_target
-        def get_value(self) -> lldb.SBValue:
+        def get_value(self) -> Optional[lldb.SBValue]:
+            if allow_unmatched and self._pp is None:
+                return None
             return self._sbvalue
 
     # Make __name__ the closest possible to the original gdb class name, so we
     # can have an informative display name in the output of `type synth list`.
     Provider.__name__ = _object_name(make_printer_func)
     return Provider
+
+
+def _legacy_printers():
+    for printer in gdb.pretty_printers:
+        if callable(printer) and id(printer) not in _native_printers:
+            yield printer
+
+
+def _match_legacy_printers(sbtype: lldb.SBType,
+                          internal_dict: LldbInternalDict) -> bool:
+    return True
+
+
+def _match_legacy_children(sbtype: lldb.SBType,
+                          internal_dict: LldbInternalDict) -> bool:
+    # Native string summaries inspect raw storage and have no synthetic
+    # provider of their own. Keep the synthetic fallback away from them.
+    if sbtype.IsReferenceType():
+        sbtype = sbtype.GetDereferencedType()
+    while sbtype.IsPointerType():
+        sbtype = sbtype.GetPointeeType()
+    name = sbtype.GetCanonicalType().GetName() or ''
+    return not re.match(
+        r'^std::(?:__[a-zA-Z0-9_]+::)?basic_string(?:_view)?<', name)
+
+
+def _lookup_legacy_printer(value: gdb.Value):
+    result = _lookup_legacy_printer_for_value(value)
+    if result is not None:
+        return result
+    # Match the pointer forwarding used by the type-based GALA formatters.
+    if value.type.sbtype().IsPointerType():
+        pointee = value.dereference()
+        if pointee.sbvalue().IsValid() and pointee.sbvalue().GetError().Success():
+            return _lookup_legacy_printer_for_value(pointee)
+
+
+def _lookup_legacy_printer_for_value(value: gdb.Value):
+    for printer in _legacy_printers():
+        if getattr(printer, 'enabled', True):
+            result = printer(value)
+            if result is not None:
+                return result
+
+
+_legacy_summary = _make_lldb_summary_function(
+    _lookup_legacy_printer, allow_unmatched=True)
+_LegacyChildProvider = _make_child_provider_class(
+    _lookup_legacy_printer, allow_unmatched=True)
+
+
+def _update_legacy_formatters(debugger: lldb.SBDebugger) -> None:
+    # The C++ language category is searched after user categories, and LLDB
+    # tries its built-in exact and regex formatters before scripted matchers.
+    # This lets value-based lookup run only as a fallback for C/C++ values.
+    if not debugger or not hasattr(lldb, 'eFormatterMatchCallback'):
+        return
+    category = debugger.GetCategory(lldb.eLanguageTypeC_plus_plus)
+    if not category.IsValid():
+        return
+    specifier = lldb.SBTypeNameSpecifier(
+        'gdb.printing._match_legacy_printers', lldb.eFormatterMatchCallback)
+    child_specifier = lldb.SBTypeNameSpecifier(
+        'gdb.printing._match_legacy_children', lldb.eFormatterMatchCallback)
+    if next(_legacy_printers(), None) is not None:
+        category.AddTypeSummary(
+            specifier, lldb.SBTypeSummary.CreateWithFunctionName(
+                'gdb.printing._legacy_summary', _TYPE_OPTIONS))
+        category.AddTypeSynthetic(
+            child_specifier, lldb.SBTypeSynthetic.CreateWithClassName(
+                'gdb.printing._LegacyChildProvider', _TYPE_OPTIONS))
+    elif category.GetSummaryForType(specifier).IsValid():
+        category.DeleteTypeSummary(specifier)
+        category.DeleteTypeSynthetic(child_specifier)
 
 
 class PrettyPrinter:
@@ -402,9 +510,8 @@ class SubPrettyPrinter:
 class RegexpCollectionPrettyPrinter(PrettyPrinter):
     """Implements a collection of prettyprinters with regexp matching.
 
-    Unlike gdb's equivalent, this class doesn't do any regex matching. Instead,
-    it registers the subprinters directly with lldb in order to use the native
-    regex support in lldb.
+    LLDB uses native regex matching for registered subprinters. Python calls
+    such as gdb.default_visualizer still use the collection as a lookup.
     """
 
     # The Subprinter class doesn't have logic of its own. It just stores what's
@@ -427,16 +534,23 @@ class RegexpCollectionPrettyPrinter(PrettyPrinter):
         self.subprinters.insert(0, self.Subprinter(name, regexp,
                                                    make_printer_func))
 
+    def __call__(self, value: gdb.Value):
+        type_name = gdb.types.get_basic_type(value.type).unqualified().tag
+        if type_name is not None:
+            for subprinter in reversed(self.subprinters):
+                if (subprinter.enabled and
+                        subprinter.compiled_regexp.search(type_name)):
+                    return subprinter.gala_make_printer_function(value)
+
 
 # Formatter matching in lldb is less flexible than gdb.
 # - gdb has a list of (gdb.Value -> printer) functions. The first
 #   function that returns a printer wins.
 #
-# - lldb has regex matching on type names and, coming soon,
-#   (lldb.SBType -> printer) callback matching.
+# - lldb matches formatters by type name, regular expression, or type callback.
 #
-# So this register_pretty_printer can't possibly be correctly implemented in
-# lldb. However, we support some common cases using the following rules.
+# Printers with subprinters use LLDB's native matching. Other callables use
+# the value-based fallback registered by _update_legacy_formatters.
 #
 # 1. The printer object must have a `subprinters` attribute.
 #
@@ -474,29 +588,37 @@ def register_pretty_printer(obj: Optional[GdbObjectFile],
         Nothing.
     """
 
-    # Default type options for all GALA formatters.
-    type_options = (lldb.eTypeOptionCascade |
-                    lldb.eTypeOptionHideEmptyAggregates)
-
-    # Create a category named after the printer.
     printer_name = _object_name(printer)
     if not printer_name:
         raise TypeError('Prettyprinter must have a name.')
 
-    if gdb.gala_get_current_debugger().GetCategory(printer_name).IsValid():
+    debugger = gdb.gala_get_current_debugger()
+    subprinters = getattr(printer, 'subprinters', None)
+    existing = [p for p in gdb.pretty_printers if _object_name(p) == printer_name]
+    has_category = debugger.GetCategory(printer_name).IsValid()
+    if existing or has_category:
         if replace:
-            gdb.gala_get_current_debugger().DeleteCategory(printer_name)
+            if has_category:
+                debugger.DeleteCategory(printer_name)
+            for registered in existing:
+                _native_printers.pop(id(registered), None)
+            gdb.pretty_printers[:] = [
+                p for p in gdb.pretty_printers if _object_name(p) != printer_name]
         else:
             raise RuntimeError(
                 'WARNING: A type category with name "%s" already exists.' %
                 printer_name)
+    if subprinters is not None:
+        _native_printers[id(printer)] = printer
     gdb.pretty_printers.append(printer)
+    if subprinters is None:
+        return
 
-    cat = gdb.gala_get_current_debugger().CreateCategory(printer_name)
+    cat = debugger.CreateCategory(printer_name)
     cat.SetEnabled(True)
 
     # Add a pair of (summary, synthetic child provider) for each subprinter.
-    for sp in printer.subprinters:
+    for sp in subprinters:
         # First, find the right matching strategy.
         if hasattr(sp, 'gala_matching_function'):
             callback_name = _add_attribute_to_current_module('gala_type_cb',
@@ -521,10 +643,10 @@ def register_pretty_printer(obj: Optional[GdbObjectFile],
         summary_provider = lldb.SBTypeSummary.CreateWithFunctionName(
                 _add_attribute_to_current_module('gala_summary',
                         _make_lldb_summary_function(make_printer_function)),
-                type_options)
+                _TYPE_OPTIONS)
         synth_provider = lldb.SBTypeSynthetic.CreateWithClassName(
                 _add_attribute_to_current_module('gala_synth',
                         _make_child_provider_class(make_printer_function)),
-                type_options)
+                _TYPE_OPTIONS)
         cat.AddTypeSummary(type_name_specifier, summary_provider)
         cat.AddTypeSynthetic(type_name_specifier, synth_provider)

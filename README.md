@@ -27,6 +27,10 @@ Do the following to start using GALA with LLDB:
 
          command script import autoload
 
+Legacy C and C++ printer scripts can append a lookup function to
+`gdb.pretty_printers`. GALA calls the functions in list order until one
+returns a printer. This fallback requires LLDB formatter callback support.
+
 ## Wiki
 
 For more information about GALA, visit the project wiki at

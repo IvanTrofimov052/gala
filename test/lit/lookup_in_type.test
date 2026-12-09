@@ -6,3 +6,15 @@ CHECK: Foo::Baz: There is no type named Baz
 CHECK: Foo::bar: 47
 CHECK: Foo::baz: There is no static field named baz
 CHECK: Foo::mutable_bar: mutable_bar is not a constexpr field
+CHECK: foo[bar]: 47
+CHECK: foo[missing]: No member with name "missing"
+CHECK: period type argument: int
+CHECK: period numerator: -1
+CHECK: period denominator: 1000
+CHECK: period out-of-range argument: No template argument at index 3
+CHECK: absolute period count: 9 (int)
+CHECK: absolute largest_count: 18446744073709551615 (unsigned long long)
+CHECK: absolute smallest_count: -9223372036854775808 (long long)
+CHECK: absolute fractional_count: 1.5 (float)
+CHECK: long double count: -1.25
+CHECK: preserved hex display: True

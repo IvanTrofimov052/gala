@@ -15,6 +15,8 @@
 ############################################################################
 
 import lldb
+import struct
+import functools
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 
@@ -26,7 +28,34 @@ class error(RuntimeError):
         return self.msg
 
 
-pretty_printers = []
+def _update_legacy_formatters(mutate):
+    @functools.wraps(mutate)
+    def wrapper(self, *args, **kwargs):
+        result = mutate(self, *args, **kwargs)
+        from . import printing
+        printing._update_legacy_formatters(gala_get_current_debugger())
+        return result
+    return wrapper
+
+
+class _PrettyPrinterList(list):
+    # LLDB can cache the absence of a formatter for a value already inspected.
+    # Refresh the formatter registration when a script mutates the GDB list.
+    __delitem__ = _update_legacy_formatters(list.__delitem__)
+    __iadd__ = _update_legacy_formatters(list.__iadd__)
+    __imul__ = _update_legacy_formatters(list.__imul__)
+    __setitem__ = _update_legacy_formatters(list.__setitem__)
+    append = _update_legacy_formatters(list.append)
+    clear = _update_legacy_formatters(list.clear)
+    extend = _update_legacy_formatters(list.extend)
+    insert = _update_legacy_formatters(list.insert)
+    pop = _update_legacy_formatters(list.pop)
+    remove = _update_legacy_formatters(list.remove)
+    reverse = _update_legacy_formatters(list.reverse)
+    sort = _update_legacy_formatters(list.sort)
+
+
+pretty_printers = _PrettyPrinterList()
 
 default_debugger = None
 current_target = None
@@ -354,8 +383,17 @@ class Type(object):
         return Type(self._sbtype_object.GetReferenceType())
 
     def template_argument(self, n: int) -> Union['Type', 'Value']:
-        # TODO: This is woefully incomplete!
-        return Type(self._sbtype_object.GetTemplateArgumentType(n))
+        if 0 <= n < lldb.LLDB_INVALID_INDEX32:
+            sbtype = self._sbtype_object
+            if sbtype.GetTemplateArgumentKind(n) == lldb.eTemplateArgumentKindType:
+                argument_type = sbtype.GetTemplateArgumentType(n)
+                if argument_type.IsValid():
+                    return Type(argument_type)
+            elif hasattr(sbtype, 'GetTemplateArgumentValue'):
+                argument = sbtype.GetTemplateArgumentValue(gala_get_current_target(), n)
+                if argument.IsValid() and argument.GetError().Success():
+                    return Value(argument)
+        raise RuntimeError('No template argument at index %d for %s.' % (n, self))
 
     def fields(self) -> List[Field]:
         t = self._sbtype_object.GetCanonicalType()
@@ -498,10 +536,20 @@ class Value(object):
             err = lldb.SBError()
             if basic_type == lldb.eBasicTypeFloat:
                 numval = self._sbvalue_object.GetData().GetFloat(err, 0)
-            elif basic_type == lldb.eBasicTypeDouble:
+            elif (basic_type == lldb.eBasicTypeDouble or
+                  (basic_type == lldb.eBasicTypeLongDouble and
+                   sbtype.GetByteSize() == 8)):
                 numval = self._sbvalue_object.GetData().GetDouble(err, 0)
             elif basic_type == lldb.eBasicTypeLongDouble:
-                numval = self._sbvalue_object.GetData().GetLongDouble(err, 0)
+                # The Python binding's GetLongDouble returns an opaque SWIG
+                # object. Ask LLDB to format the target's wider float instead.
+                value = self._sbvalue_object.Clone('value')
+                value.SetFormat(lldb.eFormatFloat)
+                try:
+                    return float(value.GetValue())
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        'Could not convert long double value to a number.') from exc
             else:
                 raise RuntimeError('Unknown float type %s.' % sbtype.name)
             if not err.Success():
@@ -666,6 +714,37 @@ class Value(object):
     def __float__(self) -> float:
         return float(self._as_number())
 
+    def __abs__(self) -> 'Value':
+        number = self._as_number()
+        # GDB reuses the value whenever it does not compare less than zero.
+        if not number < 0:
+            return self
+
+        sbvalue = self._sbvalue_object
+        sbtype = sbvalue.GetType()
+        target = sbvalue.GetTarget()
+        byte_order = target.GetByteOrder()
+        little_endian = byte_order == lldb.eByteOrderLittle
+        size = sbtype.GetByteSize()
+        if isinstance(number, int):
+            # Encode the magnitude as unsigned bits so that the minimum
+            # signed value wraps to itself in its original type.
+            raw = (-number).to_bytes(size, 'little' if little_endian else 'big')
+        elif size in (4, 8):
+            endian_format = '<' if little_endian else '>'
+            float_format = 'f' if size == 4 else 'd'
+            raw = struct.pack(endian_format + float_format, -number)
+        else:
+            # Python's float cannot retain the precision of a wider target float.
+            return _gdbvalue_from_number(-number)
+
+        data = lldb.SBData()
+        err = lldb.SBError()
+        data.SetDataWithOwnership(err, raw, byte_order, target.GetAddressByteSize())
+        if err.Fail():
+            raise error(str(err))
+        return Value(sbvalue.CreateValueFromData('value', data, sbtype))
+
     def __getitem__(self, index: Union['Value', Field, int, str]) -> 'Value':
         sbvalue = self._sbvalue_object
         # Check if we need to use a different `sbvalue`:
@@ -694,6 +773,11 @@ class Value(object):
                             'class/struct/union value is not a string.')
             member_sbvalue = _get_child_member_with_name(
                 sbvalue.GetNonSyntheticValue(), index)
+
+            if not member_sbvalue.IsValid() and hasattr(sbtype, 'GetStaticFieldWithName'):
+                static_field = sbtype.GetStaticFieldWithName(index)
+                if static_field.IsValid():
+                    member_sbvalue = static_field.GetConstantValue(sbvalue.GetTarget())
 
             if not member_sbvalue.IsValid():
                 raise error(
@@ -1028,11 +1112,14 @@ def current_progspace() -> Optional[Progspace]:
 
 def default_visualizer(value: Value) -> Any:
     for p in pretty_printers:
-        pp = p(value)
-        if pp:
-            return pp
+        if getattr(p, 'enabled', True):
+            pp = p(value)
+            if pp is not None:
+                return pp
 
 
 def __lldb_init_module(debugger: lldb.SBDebugger, internal_dict: Dict):
     global default_debugger
     default_debugger = debugger
+    from . import printing
+    printing._update_legacy_formatters(debugger)
